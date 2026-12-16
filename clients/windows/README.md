@@ -21,6 +21,16 @@ programs, so the agent could see or type into the wrong one. Start a shell in
 a console window of its own (`conhost.exe powershell`) and name the shell.
 Esc twice stops everything.
 
+Where Windows.Graphics.Capture is not supported (some VMs, remote sessions
+and stripped-down installs, public #1266), the client stops before it shares
+anything and says how to opt in to a fallback: set
+`FREEFALL_CAPTURE_FALLBACK=1` to share the full screen through DXGI Desktop
+Duplication. Windows draws no yellow border around a duplicated screen, so
+the fallback is never chosen on its own and the line printed before the first
+frame says the border is missing. Private mode never uses it: without
+Windows.Graphics.Capture, `--private` refuses rather than capture a whole
+monitor.
+
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
 (a connection check); 1 when the brain stopped the task, `--seconds` ran out
@@ -43,6 +53,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
+| Capture, fallback (opt-in) | where Windows.Graphics.Capture is not supported and `FREEFALL_CAPTURE_FALLBACK=1`: DXGI Desktop Duplication of the monitor's output, on a D3D11 device on that output's adapter; a lost duplication is opened again on the next frame. Full screen only. | `capture_mode.rs` (choose, rotation), `frame.rs` (`rotate_cw`) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |

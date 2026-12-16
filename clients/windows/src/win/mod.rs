@@ -13,6 +13,7 @@ use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
+use crate::capture_mode::CaptureMode;
 use crate::winlist;
 
 /// Once per process, on the thread that runs the session: per-monitor DPI
@@ -37,10 +38,11 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the
-/// bound instance in Private mode; None for full screen.
-pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+/// bound instance in Private mode; None for full screen. `mode` is the
+/// capture path chosen (and disclosed) before the run.
+pub fn backends(target: Option<TargetBinding>, background: bool, mode: CaptureMode) -> Result<Backends, String> {
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture::WinCapture::new(target, mode)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

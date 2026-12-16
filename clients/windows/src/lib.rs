@@ -22,6 +22,7 @@
 
 pub mod background;
 pub mod brain;
+pub mod capture_mode;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -31,6 +32,7 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
+use capture_mode::CaptureMode;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
@@ -41,15 +43,22 @@ pub const CLIENT_NAME: &str = concat!(
     env!("CARGO_PKG_VERSION_MINOR")
 );
 
-/// Shown before the first frame: what is shared, with whom, and how to stop.
-pub fn disclosure(a: &Args) -> String {
+/// Shown before the first frame: what is shared, with whom, how Windows
+/// shows it, and how to stop.
+pub fn disclosure(a: &Args, mode: CaptureMode) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let border = if mode.system_border() {
+        "Windows draws a yellow border around what is shared."
+    } else {
+        "Windows draws NO border around it: Windows.Graphics.Capture is not available here, \
+         so the screen is shared through DXGI Desktop Duplication, as you allowed."
+    };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
+         {border} Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
@@ -82,6 +91,9 @@ pub fn main() -> i32 {
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+    // Decided first: a run that cannot capture starts no brain, and the
+    // disclosure names the path that will be used.
+    let mode = planned_capture(a)?;
     let exe = std::env::current_exe().unwrap_or_default();
     let mut started = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     if let Some(b) = &started {
@@ -89,8 +101,8 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
             eprintln!("brain: {note}");
         }
     }
-    eprintln!("{}", disclosure(a));
-    let result = real(a, print);
+    eprintln!("{}", disclosure(a, mode));
+    let result = real(a, mode, print);
     match &mut started {
         // The brain this run started: if it died, its own output says why.
         Some(b) => result.map_err(|e| match b.exited() {
@@ -111,11 +123,29 @@ pub fn explain(error: String) -> String {
     }
 }
 
+/// The capture path for a real run: Windows.Graphics.Capture, or the opt-in
+/// Desktop Duplication fallback for full screen (public #1266).
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn planned_capture(a: &Args) -> Result<CaptureMode, String> {
+    win::init()?;
+    let opt_in = std::env::var(capture_mode::FALLBACK_ENV).ok();
+    capture_mode::choose(
+        win::capture::wgc_supported(),
+        a.private.is_some(),
+        capture_mode::fallback_requested(opt_in.as_deref()),
+    )
+}
+
+#[cfg(not(windows))]
+fn planned_capture(_: &Args) -> Result<CaptureMode, String> {
+    Ok(CaptureMode::Wgc)
+}
+
+#[cfg(windows)]
+fn real(a: &Args, mode: CaptureMode, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background, mode)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -127,7 +157,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(_: &Args, _: CaptureMode, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -148,14 +178,26 @@ mod tests {
     #[test]
     fn the_disclosure_names_what_is_shared() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
-        assert!(disclosure(&full).contains("full screen"));
-        assert!(disclosure(&full).contains("Esc twice"));
+        assert!(disclosure(&full, CaptureMode::Wgc).contains("full screen"));
+        assert!(disclosure(&full, CaptureMode::Wgc).contains("Esc twice"));
         assert!(
-            disclosure(&full).contains("running as administrator has focus"),
+            disclosure(&full, CaptureMode::Wgc).contains("running as administrator has focus"),
             "the hooks' known gap is said"
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
-        assert!(disclosure(&private).contains("only the windows of notepad"));
+        assert!(disclosure(&private, CaptureMode::Wgc).contains("only the windows of notepad"));
+    }
+
+    #[test]
+    fn the_disclosure_says_whether_windows_draws_its_border() {
+        let full = runner::parse_args(&["--fake".to_string()]).unwrap();
+        let wgc = disclosure(&full, CaptureMode::Wgc);
+        assert!(wgc.contains("yellow border"), "{wgc}");
+        let dup = disclosure(&full, CaptureMode::Duplication);
+        assert!(!dup.contains("yellow border"), "{dup}");
+        assert!(dup.contains("NO border"), "{dup}");
+        assert!(dup.contains("Desktop Duplication"), "{dup}");
+        assert!(dup.contains("Esc twice"), "how to stop is still said: {dup}");
     }
 
     #[test]
@@ -173,7 +215,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), |_| {})
+            real(&runner::parse_args(&[]).unwrap(), CaptureMode::Wgc, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

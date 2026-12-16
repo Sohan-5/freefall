@@ -181,9 +181,74 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+/// Turn `src` clockwise by `quarter_turns` (0 to 3). DXGI Desktop Duplication
+/// hands back a rotated display's image in the panel's own orientation; one
+/// turn per DXGI_MODE_ROTATION_ROTATE90 step gives what the user sees (the
+/// mapping of Microsoft's Desktop Duplication sample).
+pub fn rotate_cw(src: Bgra, quarter_turns: u32) -> Bgra {
+    let turns = quarter_turns % 4;
+    if turns == 0 {
+        return src;
+    }
+    let (w, h) = (src.width, src.height);
+    let (ow, oh) = if turns == 2 { (w, h) } else { (h, w) };
+    let mut data = vec![0u8; src.data.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match turns {
+                1 => (h - 1 - y, x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (y, w - 1 - x),
+            };
+            let d = (dy as usize * ow as usize + dx as usize) * 4;
+            data[d..d + 4].copy_from_slice(src.px(x, y));
+        }
+    }
+    Bgra {
+        width: ow,
+        height: oh,
+        data,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3 wide, 2 high; pixel value = its index (blue channel), alpha 255.
+    fn numbered() -> Bgra {
+        let mut b = Bgra::black(3, 2);
+        for (i, px) in b.data.chunks_exact_mut(4).enumerate() {
+            px[0] = i as u8;
+        }
+        b
+    }
+
+    fn blues(b: &Bgra) -> Vec<u8> {
+        b.data.chunks_exact(4).map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn rotation_turns_the_panel_image_clockwise() {
+        // 0 1 2
+        // 3 4 5
+        let r = rotate_cw(numbered(), 1);
+        assert_eq!((r.width, r.height), (2, 3));
+        assert_eq!(blues(&r), vec![3, 0, 4, 1, 5, 2]);
+        let r = rotate_cw(numbered(), 2);
+        assert_eq!((r.width, r.height), (3, 2));
+        assert_eq!(blues(&r), vec![5, 4, 3, 2, 1, 0]);
+        let r = rotate_cw(numbered(), 3);
+        assert_eq!((r.width, r.height), (2, 3));
+        assert_eq!(blues(&r), vec![2, 5, 1, 4, 0, 3]);
+    }
+
+    #[test]
+    fn four_turns_and_no_turn_leave_the_image_alone() {
+        assert_eq!(rotate_cw(numbered(), 0), numbered());
+        assert_eq!(rotate_cw(numbered(), 4), numbered());
+        assert_eq!(rotate_cw(rotate_cw(numbered(), 1), 3), numbered());
+    }
 
     #[test]
     fn empty_capture_frames_have_no_pixels() {

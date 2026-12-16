@@ -7,8 +7,15 @@
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
 //! system's own live indicator, next to the client's disclosure line.
+//!
+//! Fallback (opt-in, public #1266): where Windows.Graphics.Capture is not
+//! supported, full screen can use DXGI Desktop Duplication of the monitor's
+//! output instead, with its own device on that output's adapter. Windows
+//! draws no border around it, so the user opts in and the disclosure line
+//! says so ([`crate::capture_mode`]). Private mode never uses it.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
@@ -19,13 +26,16 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -34,8 +44,15 @@ use windows::core::{BOOL, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
+use crate::capture_mode::{self, CaptureMode};
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
+
+/// Whether this Windows reports Windows.Graphics.Capture as supported. A
+/// failed check counts as unsupported, as before.
+pub fn wgc_supported() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
@@ -47,18 +64,32 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    winrt: IDirect3DDevice,
+    /// The WinRT wrapper the capture frame pools need; None for Desktop
+    /// Duplication, which never touches WinRT.
+    winrt: Option<IDirect3DDevice>,
 }
 
 impl D3d {
+    /// The device for Windows.Graphics.Capture: the default adapter, wrapped for WinRT.
     fn new() -> Result<D3d, String> {
+        Self::create(None, true)
+    }
+
+    /// A device on `adapter` (Desktop Duplication needs the output's own
+    /// adapter) or on the default hardware adapter.
+    fn create(adapter: Option<&IDXGIAdapter>, winrt: bool) -> Result<D3d, String> {
+        let driver: D3D_DRIVER_TYPE = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: out pointers are valid for the call.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -77,12 +108,23 @@ impl D3d {
         let guard: ID3D11Multithread = context.cast().map_err(err("D3D11 multithread"))?;
         // SAFETY: a valid context; the call only sets a flag.
         let _ = unsafe { guard.SetMultithreadProtected(true) };
-        let dxgi: IDXGIDevice = device.cast().map_err(err("DXGI device"))?;
-        // SAFETY: a valid DXGI device.
-        let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-            .and_then(|i| i.cast())
-            .map_err(err("WinRT device"))?;
+        let winrt = if winrt {
+            let dxgi: IDXGIDevice = device.cast().map_err(err("DXGI device"))?;
+            // SAFETY: a valid DXGI device.
+            let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+                .and_then(|i| i.cast())
+                .map_err(err("WinRT device"))?;
+            Some(winrt)
+        } else {
+            None
+        };
         Ok(D3d { device, context, winrt })
+    }
+
+    fn winrt(&self) -> Result<&IDirect3DDevice, String> {
+        self.winrt
+            .as_ref()
+            .ok_or_else(|| "capture: no WinRT device for Windows.Graphics.Capture".into())
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
@@ -137,7 +179,7 @@ impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
         let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
+            Direct3D11CaptureFramePool::CreateFreeThreaded(d3d.winrt()?, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
@@ -182,7 +224,7 @@ impl Stream {
                     if content.Width != self.size.Width || content.Height != self.size.Height {
                         // The window or monitor changed size: new buffers for the next frames.
                         self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .Recreate(d3d.winrt()?, FORMAT, 2, content)
                             .map_err(err("recreate"))?;
                         self.size = content;
                     }
@@ -204,6 +246,108 @@ impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+/// One duplicated monitor (the fallback): a device on the output's own
+/// adapter, the duplication, the output's rotation, and the last image
+/// (Windows only hands one over when the screen changed).
+struct Dup {
+    d3d: D3d,
+    dup: IDXGIOutputDuplication,
+    turns: u32,
+    last: Option<Bgra>,
+}
+
+impl Dup {
+    /// Find the DXGI output showing `monitor` and duplicate it.
+    fn open(monitor: HMONITOR) -> Result<Dup, String> {
+        // SAFETY: plain factory creation.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(err("DXGI factory"))?;
+        for a in 0.. {
+            // SAFETY: index enumeration on a valid factory; NOT_FOUND ends it.
+            let adapter = match unsafe { factory.EnumAdapters1(a) } {
+                Ok(adapter) => adapter,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(err("DXGI adapter")(e)),
+            };
+            for o in 0.. {
+                // SAFETY: as above, on a valid adapter.
+                let output = match unsafe { adapter.EnumOutputs(o) } {
+                    Ok(output) => output,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(err("DXGI output")(e)),
+                };
+                // SAFETY: a valid output.
+                let desc = unsafe { output.GetDesc() }.map_err(err("DXGI output desc"))?;
+                if desc.Monitor != monitor {
+                    continue;
+                }
+                let adapter: IDXGIAdapter = adapter.cast().map_err(err("DXGI adapter"))?;
+                let d3d = D3d::create(Some(&adapter), false)?;
+                let output: IDXGIOutput1 = output.cast().map_err(err("DXGI output 1.1"))?;
+                // SAFETY: a device created on this output's adapter.
+                let dup = unsafe { output.DuplicateOutput(&d3d.device) }.map_err(err("Desktop Duplication"))?;
+                return Ok(Dup {
+                    d3d,
+                    dup,
+                    turns: capture_mode::quarter_turns(desc.Rotation.0),
+                    last: None,
+                });
+            }
+        }
+        Err("capture: no DXGI output shows this monitor".into())
+    }
+
+    /// Take the newest image, if the screen changed. Waits for the first one;
+    /// later, an unchanged screen keeps the previous image. Any error (the
+    /// duplication is lost on a mode change, a full-screen app or the secure
+    /// desktop) is returned, and the caller opens a new duplication next time.
+    fn refresh(&mut self) -> Result<(), String> {
+        let wait = if self.last.is_none() {
+            FIRST_FRAME_WAIT.as_millis() as u32
+        } else {
+            0
+        };
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: valid out pointers; every acquired frame is released below.
+        match unsafe { self.dup.AcquireNextFrame(wait, &mut info, &mut resource) } {
+            Ok(()) => {
+                // LastPresentTime 0: only the pointer moved; the image is unchanged.
+                let image = if info.LastPresentTime == 0 && self.last.is_some() {
+                    Ok(None)
+                } else {
+                    self.read(resource).map(Some)
+                };
+                // SAFETY: the frame acquired above, released once.
+                let _ = unsafe { self.dup.ReleaseFrame() };
+                if let Some(img) = image? {
+                    self.last = Some(img);
+                }
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(e) => return Err(err("Desktop Duplication frame")(e)),
+        }
+        match self.last {
+            Some(_) => Ok(()),
+            None => Err("capture: Desktop Duplication sent no frame".into()),
+        }
+    }
+
+    fn read(&self, resource: Option<IDXGIResource>) -> Result<Bgra, String> {
+        let texture: ID3D11Texture2D = resource
+            .ok_or("capture: no desktop image")?
+            .cast()
+            .map_err(err("desktop texture"))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a valid texture and out pointer.
+        unsafe { texture.GetDesc(&mut desc) };
+        let size = SizeInt32 {
+            Width: desc.Width as i32,
+            Height: desc.Height as i32,
+        };
+        Ok(frame::rotate_cw(self.d3d.read(&texture, size)?, self.turns))
     }
 }
 
@@ -244,29 +388,40 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub struct WinCapture {
-    d3d: D3d,
+    /// The Windows.Graphics.Capture device; None in the Desktop Duplication fallback.
+    d3d: Option<D3d>,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
+    /// The fallback's duplicated monitors, keyed by -(display id) like streams.
+    dups: HashMap<isize, Dup>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
 }
 
 impl WinCapture {
-    pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
-        }
+    /// `mode` comes from [`capture_mode::choose`], which never picks Desktop
+    /// Duplication for Private mode; checked again here.
+    pub fn new(target: Option<TargetBinding>, mode: CaptureMode) -> Result<WinCapture, String> {
+        capture_mode::choose(
+            mode == CaptureMode::Wgc && wgc_supported(),
+            target.is_some(),
+            mode == CaptureMode::Duplication,
+        )?;
         let monitors = monitors();
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
         Ok(WinCapture {
-            d3d: D3d::new()?,
+            d3d: match mode {
+                CaptureMode::Wgc => Some(D3d::new()?),
+                CaptureMode::Duplication => None,
+            },
             jpeg: Jpeg::new()?,
             monitors,
             streams: HashMap::new(),
+            dups: HashMap::new(),
             target,
         })
     }
@@ -289,6 +444,7 @@ impl WinCapture {
         let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
             self.streams.remove(&key);
+            self.dups.remove(&key);
         }
         self.monitors = fresh;
     }
@@ -300,26 +456,64 @@ impl WinCapture {
             .get(display.wrapping_sub(1) as usize)
             .ok_or("capture: unknown display")?;
         let key = -(display as isize);
-        if !self.streams.contains_key(&key) {
-            // SAFETY: a monitor handle from EnumDisplayMonitors.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+        let Some(d3d) = &self.d3d else {
+            return Ok((self.duplicated(key, m)?, m.rect));
+        };
+        let stream = match self.streams.entry(key) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(slot) => {
+                // SAFETY: a monitor handle from EnumDisplayMonitors.
+                let item: GraphicsCaptureItem =
+                    unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
+                slot.insert(Stream::open(d3d, item)?)
+            }
+        };
+        Ok((stream.latest(d3d)?, m.rect))
+    }
+
+    /// The fallback's newest image of monitor `m`. A failed duplication is
+    /// dropped and opened again on the next frame. The image must match the
+    /// monitor's size, so the crop to the plan's region stays exact.
+    fn duplicated(&mut self, key: isize, m: Monitor) -> Result<&Bgra, String> {
+        let dup = match self.dups.entry(key) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Dup::open(m.handle)?),
+        };
+        if let Err(e) = dup.refresh() {
+            self.dups.remove(&key);
+            return Err(e);
         }
-        let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
-        Ok((img, m.rect))
+        let got = self.dups[&key].last.as_ref().map(|img| (img.width, img.height));
+        let want = ((m.rect[2] - m.rect[0]) as u32, (m.rect[3] - m.rect[1]) as u32);
+        if got != Some(want) {
+            self.dups.remove(&key);
+            return Err(format!(
+                "capture: Desktop Duplication image is {got:?}, the monitor {}x{}",
+                want.0, want.1
+            ));
+        }
+        self.dups[&key]
+            .last
+            .as_ref()
+            .ok_or_else(|| "capture: Desktop Duplication sent no frame".into())
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        if !self.streams.contains_key(&hwnd) {
-            // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
-        }
-        let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        // Private mode never runs without Windows.Graphics.Capture (checked in new()).
+        let d3d = self
+            .d3d
+            .as_ref()
+            .ok_or("capture: Private mode needs Windows.Graphics.Capture")?;
+        let stream = match self.streams.entry(hwnd) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(slot) => {
+                // SAFETY: a top-level window handle of the bound target, checked by the caller.
+                let item: GraphicsCaptureItem =
+                    unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
+                slot.insert(Stream::open(d3d, item)?)
+            }
+        };
+        stream.latest(d3d)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {

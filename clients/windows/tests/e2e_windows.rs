@@ -25,6 +25,7 @@ use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
+use freefall_windows::capture_mode::CaptureMode;
 use freefall_windows::{CLIENT_NAME, win};
 
 const SECRET: &str = "fixture-secret-7f3a";
@@ -205,7 +206,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
 
     // A Background session: focus-stealing UIA actions are refused (#747);
     // typing (SetValue) and pressing (Invoke) still run.
-    let mut b = win::backends(Some(target), true).unwrap();
+    let mut b = win::backends(Some(target), true, CaptureMode::Wgc).unwrap();
     let trees = Rc::new(RefCell::new(Vec::new()));
     let reads = Rc::new(RefCell::new(Vec::new()));
     let frames = Rc::new(RefCell::new(Vec::new()));
@@ -315,7 +316,7 @@ fn full_screen_capture_sends_the_primary_display() {
     // Each step is logged first, so a crash in native code names its call.
     eprintln!("capture e2e: backends");
     win::init().unwrap();
-    let mut b = win::backends(None, false).unwrap();
+    let mut b = win::backends(None, false, CaptureMode::Wgc).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
     eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
@@ -324,6 +325,44 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// The opt-in fallback for machines without Windows.Graphics.Capture
+/// (public #1266), forced here on a desktop that has it: the whole primary
+/// display through DXGI Desktop Duplication, scaled like any frame.
+#[test]
+fn desktop_duplication_sends_the_primary_display() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    eprintln!("duplication e2e: backends");
+    let mut b = win::backends(None, false, CaptureMode::Duplication).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let first = b.capture.grab(1, &plan).unwrap();
+    // A second grab of an unchanged screen reuses the last image.
+    let again = b.capture.grab(1, &plan).unwrap();
+    eprintln!(
+        "duplication e2e: display 1 is {bounds:?}, frame {}x{}",
+        first.width, first.height
+    );
+    let width = (bounds[2] as u32).min(1920);
+    let height = (bounds[3] * width as f64 / bounds[2]) as u32;
+    for f in [&first, &again] {
+        assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(f.owner, None);
+        assert_eq!((f.width, f.height), (width, height));
+    }
+}
+
+#[test]
+fn private_mode_never_uses_desktop_duplication() {
+    let target = freefall_client_core::runner::FAKE_TARGET;
+    match win::backends(Some(target), false, CaptureMode::Duplication) {
+        Ok(_) => panic!("Private mode started on Desktop Duplication"),
+        Err(e) => assert!(e.contains("never falls back"), "{e}"),
+    }
 }
 
 #[test]
@@ -389,7 +428,7 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
         }
     };
     assert_eq!(target.pid, fx.pid);
-    let mut b = win::backends(Some(target), false).unwrap();
+    let mut b = win::backends(Some(target), false, CaptureMode::Wgc).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
 
